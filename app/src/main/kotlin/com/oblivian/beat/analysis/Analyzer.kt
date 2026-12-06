@@ -118,32 +118,42 @@ object Analyzer {
                 val peaks = pickPeaks(ev, 1.8f, 8, 2, 0.1f)
                 val grid = fitGrid(ev, peaks, fps)
                 val raws = toRaw(peaks, grid, 0.05f, true, ::tOf)
-                val notes = ArrayList<Note>()
+                // Each hit gets the pitch-centre of its transient (low thump ... high sizzle). Lanes are then
+                // spread over THIS song's own range, so similar-sounding hits always share a lane and all
+                // four lanes get used whatever the drum kit sounds like.
+                val keep = ArrayList<Raw>()
+                val cent = ArrayList<Float>()
+                val kick = ArrayList<Boolean>()
                 for (raw in raws) {
-                    // Classify by where the transient's real (linear) energy sits: thump, body, or sizzle.
-                    var bestE = FloatArray(4)
-                    var bestTotal = -1f
+                    var num = 0f
+                    var den = 0f
+                    var peak = -1f
                     for (f in max(0, raw.frame - 1)..min(nFrames - 1, raw.frame + 1)) {
-                        val e = FloatArray(4)
-                        for (b in 0..3) {
-                            for (k in edges[b] until edges[b + 1]) {
-                                val lin = (exp(lg[f][k]) - 1f) / 10f
-                                val base = (exp(med[f][k - 1]) - 1f) / 10f
-                                if (lin > base) e[b] += lin - base
-                            }
+                        var n2 = 0f
+                        var d2 = 0f
+                        for (k in edges[0] until edges[4]) {
+                            val lin = (exp(lg[f][k]) - 1f) / 10f
+                            val base = (exp(med[f][k - 1]) - 1f) / 10f
+                            if (lin > base) { val e = lin - base; n2 += ln(k.toFloat()) * e; d2 += e }
                         }
-                        val tot = e[0] + e[1] + e[2] + e[3]
-                        if (tot > bestTotal) { bestTotal = tot; bestE = e }
+                        if (d2 > peak) { peak = d2; num = n2; den = d2 }
                     }
-                    if (bestTotal <= 0f) continue
-                    val lane = when {
-                        bestE[0] / bestTotal >= 0.4f -> 0            // kick
-                        bestE[3] / bestTotal >= 0.4f && (bestE[0] + bestE[1]) / bestTotal < 0.15f -> 3 // hat / cymbal
-                        bestE[1] >= bestE[2] -> 1                    // snare body / tom
-                        else -> 2                                    // snare crack / clap
+                    if (den <= 0f) continue
+                    // a thump with little else on top is the kick
+                    var low = 0f
+                    for (k in edges[0] until edges[1]) {
+                        val f = raw.frame
+                        val lin = (exp(lg[f][k]) - 1f) / 10f
+                        val base = (exp(med[f][k - 1]) - 1f) / 10f
+                        if (lin > base) low += lin - base
                     }
-                    notes.add(Note(raw.t, lane, raw.strength))
+                    keep.add(raw); cent.add(num / den); kick.add(low / den >= 0.4f)
                 }
+                val rest = keep.indices.filter { !kick[it] }
+                val restLanes = lanesByThreshold(FloatArray(rest.size) { cent[rest[it]] }, 3, 1)
+                val dl = IntArray(keep.size)
+                for ((j, i) in rest.withIndex()) dl[i] = restLanes[j]
+                val notes = keep.mapIndexed { i, r -> Note(r.t, dl[i], r.strength) }
                 Pair(grid.bpm, notes)
             }
 
@@ -634,15 +644,24 @@ object Analyzer {
     // ---------------------------------------------------------------- lanes
 
     /** Splits values into 4 lanes at their quartiles; equal values always share a lane. */
-    private fun lanesByThreshold(values: FloatArray): IntArray {
+    /** Spreads values over [groups] lanes by rank; identical values always share a lane. */
+    private fun lanesByThreshold(values: FloatArray, groups: Int = 4, firstLane: Int = 0): IntArray {
         val n = values.size
         if (n == 0) return IntArray(0)
         val s = values.sortedArray()
-        val q1 = s[n / 4]; val q2 = s[n / 2]; val q3 = s[min(n - 1, 3 * n / 4)]
-        return IntArray(n) { i ->
-            val v = values[i]
-            (if (v >= q1) 1 else 0) + (if (v >= q2) 1 else 0) + (if (v >= q3) 1 else 0)
+        fun boundary(target: Int): Float {
+            // the value change closest to the wanted rank
+            var best = -1
+            for (d in 0 until n) {
+                for (i in intArrayOf(target - d, target + d)) {
+                    if (i in 1 until n && s[i] != s[i - 1]) { best = i; break }
+                }
+                if (best >= 0) break
+            }
+            return if (best >= 0) s[best] else Float.MAX_VALUE
         }
+        val cuts = FloatArray(groups - 1) { boundary(n * (it + 1) / groups) }
+        return IntArray(n) { i -> firstLane + cuts.count { values[i] >= it } }
     }
 
     private fun antiRepeat(lane: IntArray): IntArray {
