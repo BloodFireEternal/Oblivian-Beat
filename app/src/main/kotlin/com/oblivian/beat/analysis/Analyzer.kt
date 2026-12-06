@@ -1,0 +1,450 @@
+package com.oblivian.beat.analysis
+
+import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.math.hypot
+import kotlin.math.ln
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.pow
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
+
+/** What the chart should follow. */
+enum class Target(val label: String, val hint: String) {
+    RHYTHM("Rhythm", "Beat and groove of the whole song"),
+    SINGING("Singing", "Sung words and syllables (best effort)"),
+    DRUM("Drum", "Kick, snare and hats on separate lanes"),
+    GUITAR("Guitar", "Guitar notes, favors panned guitars (best effort)")
+}
+
+data class Note(val t: Float, val lane: Int, val strength: Float)
+data class Analysis(val target: Target, val bpm: Float, val durationSec: Float, val notes: List<Note>)
+
+/**
+ * Turns decoded audio into a 4-lane chart. Pure Kotlin so it can be tested on a desktop JVM.
+ * No machine-learning model is used; every mode is signal processing, so Singing and Guitar are
+ * approximations unless the analyzed audio is already a separated stem.
+ */
+object Analyzer {
+    const val N = 1024
+    const val H = 512
+
+    private enum class SpecKind { MID, CENTER, PANNED }
+    private class Spec(val lg: Array<FloatArray>, val centroid: FloatArray)
+    private class Peak(val pos: Float, val frame: Int, val strength: Float)
+    private class Raw(val t: Float, val strength: Float, val frame: Int)
+    private class Grid(val bpm: Float, val snap: Boolean, val step: Float, val offset: Float)
+
+    /** pcm is interleaved 16-bit with [channels] 1 or 2. */
+    fun analyze(
+        pcm: ShortArray, channels: Int, sampleRate: Int, target: Target,
+        onProgress: (Float) -> Unit = {}
+    ): Analysis {
+        val factor = max(1, (sampleRate / 22050.0).roundToInt())
+        val sr2 = sampleRate / factor
+        val n = pcm.size / channels / factor
+        val stereo = channels > 1
+        val duration = pcm.size.toFloat() / channels / sampleRate
+        val left = FloatArray(n)
+        val right = if (stereo) FloatArray(n) else left
+        for (i in 0 until n) {
+            var sl = 0; var sr = 0
+            for (j in 0 until factor) {
+                val idx = (i * factor + j) * channels
+                sl += pcm[idx]
+                if (stereo) sr += pcm[idx + 1]
+            }
+            left[i] = sl / (32768f * factor)
+            if (stereo) right[i] = sr / (32768f * factor)
+        }
+        val nFrames = if (n < N) 0 else 1 + (n - N) / H
+        if (nFrames < 32) return Analysis(target, 0f, duration, emptyList())
+
+        val binHz = sr2.toFloat() / N
+        fun bin(hz: Float) = (hz / binHz).roundToInt()
+        val kmax = min(N / 2 - 1, bin(9000f))
+        val fps = sr2.toFloat() / H
+        fun tOf(pos: Float) = (pos * H + N / 2f) / sr2
+
+        val kind = when (target) {
+            Target.GUITAR -> SpecKind.PANNED
+            Target.SINGING -> SpecKind.CENTER
+            else -> SpecKind.MID
+        }
+        val spec = spectrogram(left, right, stereo, nFrames, kmax, kind) { onProgress(it * 0.8f) }
+        val lg = spec.lg
+
+        val result: Pair<Float, List<Note>> = when (target) {
+            Target.RHYTHM -> {
+                val flux = fluxRows(lg, 1, min(kmax, bin(8000f)))
+                val peaks = pickPeaks(flux, 1.5f, 8, 3)
+                val grid = fitGrid(flux, peaks, fps)
+                val raws = toRaw(peaks, grid, 0.07f, false, ::tOf)
+                val cs = FloatArray(raws.size) { i ->
+                    (spec.centroid[raws[i].frame] + spec.centroid[min(nFrames - 1, raws[i].frame + 1)]) / 2f
+                }
+                val lanes = antiRepeat(lanesByThreshold(cs))
+                Pair(grid.bpm, raws.mapIndexed { i, r -> Note(r.t, lanes[i], r.strength) })
+            }
+
+            Target.DRUM -> {
+                // Anything still loud after a median over time is sustained (bass, voice, guitar).
+                // What rises above that median is a short transient, i.e. a drum hit.
+                val med = timeMedian(lg, 1, kmax, 4)
+                val edges = intArrayOf(max(1, bin(30f)), bin(150f), bin(1000f), bin(5000f), kmax)
+                // Average transient size per frequency bin, for kick / low-mid / high-mid / top bands.
+                val r = Array(4) { FloatArray(nFrames) }
+                for (f in 0 until nFrames) {
+                    for (b in 0..3) {
+                        var sum = 0f
+                        for (k in edges[b] until edges[b + 1]) {
+                            val d = lg[f][k] - med[f][k - 1]
+                            if (d > 0f) sum += d
+                        }
+                        r[b][f] = sum / max(1, edges[b + 1] - edges[b])
+                    }
+                }
+                // Each band is scaled by its own average so quiet hats count as much as a loud kick.
+                val norm = Array(4) { b ->
+                    val m = r[b].average().toFloat() + 1e-4f
+                    FloatArray(nFrames) { r[b][it] / m }
+                }
+                val ev = FloatArray(nFrames) { f -> norm[0][f] + norm[1][f] + norm[2][f] + norm[3][f] }
+                val peaks = pickPeaks(ev, 1.8f, 8, 2, 0.1f)
+                val grid = fitGrid(ev, peaks, fps)
+                val raws = toRaw(peaks, grid, 0.05f, true, ::tOf)
+                val notes = ArrayList<Note>()
+                for (raw in raws) {
+                    // Classify by where the transient's real (linear) energy sits: thump, body, or sizzle.
+                    var bestE = FloatArray(4)
+                    var bestTotal = -1f
+                    for (f in max(0, raw.frame - 1)..min(nFrames - 1, raw.frame + 1)) {
+                        val e = FloatArray(4)
+                        for (b in 0..3) {
+                            for (k in edges[b] until edges[b + 1]) {
+                                val lin = (exp(lg[f][k]) - 1f) / 10f
+                                val base = (exp(med[f][k - 1]) - 1f) / 10f
+                                if (lin > base) e[b] += lin - base
+                            }
+                        }
+                        val tot = e[0] + e[1] + e[2] + e[3]
+                        if (tot > bestTotal) { bestTotal = tot; bestE = e }
+                    }
+                    if (bestTotal <= 0f) continue
+                    val lane = when {
+                        bestE[0] / bestTotal >= 0.4f -> 0            // kick
+                        bestE[3] / bestTotal >= 0.4f && (bestE[0] + bestE[1]) / bestTotal < 0.15f -> 3 // hat / cymbal
+                        bestE[1] >= bestE[2] -> 1                    // snare body / tom
+                        else -> 2                                    // snare crack / clap
+                    }
+                    notes.add(Note(raw.t, lane, raw.strength))
+                }
+                Pair(grid.bpm, notes)
+            }
+
+            Target.SINGING, Target.GUITAR -> {
+                val sing = target == Target.SINGING
+                val k0 = bin(if (sing) 150f else 80f)
+                val k1 = min(kmax, bin(if (sing) 3500f else 5000f))
+                // A median over time keeps sustained tones and removes short transients (drums).
+                val hv = timeMedian(lg, k0, k1, if (sing) 4 else 3)
+                val flux = fluxRows(hv, 0, hv[0].size)
+                val peaks = if (sing) pickPeaks(flux, 1.7f, 10, 5, 0.3f) else pickPeaks(flux, 1.5f, 10, 3, 0.3f)
+                val pitch = pitchTrack(hv, k0, binHz, if (sing) 43 else 40, if (sing) 79 else 88)
+                val raws = toRaw(peaks, null, if (sing) 0.11f else 0.07f, false, ::tOf)
+                val p = FloatArray(raws.size) { pitch[min(nFrames - 1, raws[it].frame + 2)].toFloat() }
+                val lanes = lanesByThreshold(p)
+                Pair(0f, raws.mapIndexed { i, r -> Note(r.t, lanes[i], r.strength) })
+            }
+        }
+        onProgress(1f)
+        return Analysis(target, result.first, duration, result.second.sortedBy { it.t })
+    }
+
+
+    // ---------------------------------------------------------------- spectrogram
+
+    private fun spectrogram(
+        left: FloatArray, right: FloatArray, stereo: Boolean, nFrames: Int, kmax: Int,
+        kind: SpecKind, progress: (Float) -> Unit
+    ): Spec {
+        val fft = Fft(N)
+        val win = FloatArray(N) { (0.5 - 0.5 * kotlin.math.cos(2.0 * Math.PI * it / (N - 1))).toFloat() }
+        val re = FloatArray(N)
+        val im = FloatArray(N)
+        val lg = Array(nFrames) { FloatArray(kmax) }
+        val centroid = FloatArray(nFrames)
+        val logK = FloatArray(kmax) { ln(max(1, it).toFloat()) }
+        for (f in 0 until nFrames) {
+            val off = f * H
+            for (i in 0 until N) {
+                re[i] = left[off + i] * win[i]
+                im[i] = if (stereo) right[off + i] * win[i] else 0f
+            }
+            fft.transform(re, im)
+            var num = 0f
+            var den = 0f
+            val row = lg[f]
+            for (k in 1 until kmax) {
+                val k2 = N - k
+                val lre: Float; val lim: Float; val rre: Float; val rim: Float
+                if (stereo) {
+                    // Two real signals in one complex FFT: split them back into left and right.
+                    lre = (re[k] + re[k2]) / 2f; lim = (im[k] - im[k2]) / 2f
+                    rre = (im[k] + im[k2]) / 2f; rim = -(re[k] - re[k2]) / 2f
+                } else {
+                    lre = re[k]; lim = im[k]; rre = lre; rim = lim
+                }
+                val mid = hypot((lre + rre) / 2f, (lim + rim) / 2f)
+                val v = if (stereo && kind != SpecKind.MID) {
+                    val lm = hypot(lre, lim)
+                    val rm = hypot(rre, rim)
+                    if (kind == SpecKind.CENTER) {
+                        // Vocals sit in the middle: only what both channels share survives.
+                        min(lm, rm)
+                    } else {
+                        // Center-panned sources (vocals, kick, bass) cancel; hard-panned guitars survive.
+                        max(lm, rm) - 0.9f * min(lm, rm)
+                    }
+                } else mid
+                row[k] = if (kind == SpecKind.MID) ln(1f + 10f * v) else v
+                num += logK[k] * mid
+                den += mid
+            }
+            centroid[f] = if (den > 1e-6f) exp(num / den) else 1f
+            if (f % 256 == 0) progress(f.toFloat() / nFrames)
+        }
+        return Spec(lg, centroid)
+    }
+
+    // ---------------------------------------------------------------- features
+
+    private fun fluxRows(rows: Array<FloatArray>, k0: Int, k1: Int): FloatArray {
+        val out = FloatArray(rows.size)
+        for (f in 1 until rows.size) {
+            var s = 0f
+            val a = rows[f]; val b = rows[f - 1]
+            for (k in k0 until k1) {
+                val d = a[k] - b[k]
+                if (d > 0f) s += d
+            }
+            out[f] = s
+        }
+        return out
+    }
+
+    private fun median(a: FloatArray, n: Int): Float {
+        for (i in 1 until n) {
+            val v = a[i]
+            var j = i - 1
+            while (j >= 0 && a[j] > v) { a[j + 1] = a[j]; j-- }
+            a[j + 1] = v
+        }
+        return a[n / 2]
+    }
+
+    private fun timeMedian(lg: Array<FloatArray>, k0: Int, k1: Int, w: Int): Array<FloatArray> {
+        val nF = lg.size
+        val width = k1 - k0
+        val out = Array(nF) { FloatArray(width) }
+        val buf = FloatArray(2 * w + 1)
+        for (f in 0 until nF) {
+            val a = max(0, f - w)
+            val b = min(nF - 1, f + w)
+            val cnt = b - a + 1
+            for (k in 0 until width) {
+                for (j in 0 until cnt) buf[j] = lg[a + j][k0 + k]
+                out[f][k] = median(buf, cnt)
+            }
+        }
+        return out
+    }
+
+    /** Harmonic-summation pitch estimate per frame, as MIDI note numbers. */
+    private fun pitchTrack(h: Array<FloatArray>, k0: Int, binHz: Float, midiLo: Int, midiHi: Int): IntArray {
+        val width = h[0].size
+        val nCand = midiHi - midiLo + 1
+        val harmonics = 6
+        val bins = Array(nCand) { c ->
+            val f0 = 440f * 2f.pow((midiLo + c - 69) / 12f)
+            IntArray(harmonics) { hh -> ((hh + 1) * f0 / binHz).roundToInt() - k0 }
+        }
+        val weight = FloatArray(harmonics) { 1f / sqrt(it + 1f) }
+        val out = IntArray(h.size)
+        for (f in h.indices) {
+            val row = h[f]
+            var best = -1f
+            var bi = 0
+            for (c in 0 until nCand) {
+                var s = 0f
+                for (hh in 0 until harmonics) {
+                    val kb = bins[c][hh]
+                    if (kb in 1 until width - 1) s += max(row[kb - 1], max(row[kb], row[kb + 1])) * weight[hh]
+                }
+                if (s > best) { best = s; bi = c }
+            }
+            out[f] = midiLo + bi
+        }
+        return out
+    }
+
+    // ---------------------------------------------------------------- peaks and grid
+
+    private fun pickPeaks(flux: FloatArray, meanMul: Float, halfWin: Int, gap: Int, minRel: Float = 0f): List<Peak> {
+        val n = flux.size
+        val floor = if (minRel > 0f) flux.sortedArray()[(n * 0.98f).toInt().coerceAtMost(n - 1)] * minRel else 0f
+        val prefix = DoubleArray(n + 1)
+        for (i in 0 until n) prefix[i + 1] = prefix[i] + flux[i]
+        val gmean = (prefix[n] / n).toFloat()
+        val out = ArrayList<Peak>()
+        for (i in 1 until n - 1) {
+            val lo = max(0, i - halfWin)
+            val hi = min(n, i + halfWin + 1)
+            val lmean = ((prefix[hi] - prefix[lo]) / (hi - lo)).toFloat()
+            val v = flux[i]
+            if (v <= lmean * meanMul + 0.1f * gmean || v < floor) continue
+            var isMax = true
+            for (j in max(0, i - gap)..min(n - 1, i + gap)) if (flux[j] > v) { isMax = false; break }
+            if (!isMax) continue
+            val a = flux[i - 1]; val c = flux[i + 1]
+            val den = a - 2f * v + c
+            val d = if (den < -1e-9f) (0.5f * (a - c) / den).coerceIn(-0.5f, 0.5f) else 0f
+            out.add(Peak(i + d, i, v / max(gmean, 1e-6f)))
+        }
+        return out
+    }
+
+    private fun fitGrid(flux: FloatArray, peaks: List<Peak>, fps: Float): Grid {
+        val none = Grid(0f, false, 1f, 0f)
+        val n = flux.size
+        if (peaks.size < 8) return none
+        val gmean = flux.average().toFloat()
+        val x = FloatArray(n) { flux[it] - gmean }
+        val minLag = max(2, (fps * 60f / 180f).toInt())
+        val maxLag = (fps * 60f / 70f).toInt()
+        if (maxLag + 2 >= n) return none
+        val sc = FloatArray(maxLag + 2)
+        for (lag in minLag..maxLag) {
+            var s = 0f
+            for (i in lag until n) s += x[i] * x[i - lag]
+            s /= (n - lag)
+            val z = ln(60f * fps / lag / 120f) / 0.6f
+            sc[lag] = s * exp(-0.5f * z * z) // gentle preference for tempos near 120
+        }
+        var bl = minLag
+        for (l in minLag..maxLag) if (sc[l] > sc[bl]) bl = l
+        var p = bl.toFloat()
+        if (bl > minLag && bl < maxLag) {
+            val a = sc[bl - 1]; val b = sc[bl]; val c = sc[bl + 1]
+            val den = a - 2f * b + c
+            if (den != 0f) p = bl + 0.5f * (a - c) / den
+        }
+        // Fine search: slide the period +-3% and the phase until the beat comb sits on the onsets.
+        val sm = FloatArray(n) { i -> 0.25f * flux[max(0, i - 1)] + 0.5f * flux[i] + 0.25f * flux[min(n - 1, i + 1)] }
+        var bestS = -1e9f; var bestO = 0f; var bestP = p
+        var d = -0.03f
+        while (d <= 0.0301f) {
+            val pp = p * (1f + d)
+            var o = 0f
+            while (o < pp) {
+                var s = 0f; var cnt = 0; var k = 0
+                while (true) {
+                    val fi = (o + k * pp).roundToInt()
+                    if (fi >= n) break
+                    s += sm[fi]; cnt++; k++
+                }
+                if (cnt > 0 && s / cnt > bestS) { bestS = s / cnt; bestO = o; bestP = pp }
+                o += 0.5f
+            }
+            d += 0.001f
+        }
+        p = bestP
+        var o = bestO
+        // Pick the beat subdivision that the strong onsets line up with best.
+        val sorted = peaks.map { it.strength }.sorted()
+        val med = sorted[sorted.size / 2]
+        val strong = peaks.filter { it.strength >= med }
+        fun cover(st: Float): Float {
+            var ok = 0
+            for (pk in strong) if (abs(pk.pos - (o + ((pk.pos - o) / st).roundToInt() * st)) <= 0.15f * st) ok++
+            return ok.toFloat() / strong.size
+        }
+        var bestSc = -1f
+        var step = p / 2f
+        for (div in 1..4) {
+            val sc2 = (cover(p / div) - 0.3f) / 0.7f
+            if (sc2 > bestSc + 0.03f) { bestSc = sc2; step = p / div }
+        }
+        val snap = bestSc >= 0.5f
+        if (snap) {
+            // Least-squares refit removes tempo drift over a long song.
+            repeat(4) {
+                var cnt = 0; var sg = 0.0; var sf = 0.0
+                val gl = ArrayList<Double>(); val fl = ArrayList<Double>()
+                for (pk in strong) {
+                    val gi = ((pk.pos - o) / step).roundToInt()
+                    if (abs(pk.pos - (o + gi * step)) <= 0.15f * step) {
+                        gl.add(gi.toDouble()); fl.add(pk.pos.toDouble()); sg += gi; sf += pk.pos; cnt++
+                    }
+                }
+                if (cnt >= 8) {
+                    val gm = sg / cnt; val fm = sf / cnt
+                    var cov = 0.0; var vr = 0.0
+                    for (i in 0 until cnt) { cov += (gl[i] - gm) * (fl[i] - fm); vr += (gl[i] - gm) * (gl[i] - gm) }
+                    if (vr > 0.0) { step = (cov / vr).toFloat(); o = (fm - step * gm).toFloat() }
+                }
+            }
+        }
+        return Grid(60f * fps / p, snap, step, o)
+    }
+
+    private fun toRaw(peaks: List<Peak>, grid: Grid?, minGapSec: Float, keepOffGrid: Boolean, tOf: (Float) -> Float): List<Raw> {
+        if (peaks.isEmpty()) return emptyList()
+        val sorted = peaks.map { it.strength }.sorted()
+        val med = sorted[sorted.size / 2]
+        val map = HashMap<Long, Raw>()
+        for (pk in peaks) {
+            val key: Long
+            val t: Float
+            if (grid != null && grid.snap) {
+                val gi = ((pk.pos - grid.offset) / grid.step).roundToInt()
+                val gf = grid.offset + gi * grid.step
+                if (abs(pk.pos - gf) <= 0.15f * grid.step) { key = gi.toLong(); t = tOf(gf) }
+                else if (keepOffGrid || pk.strength >= 1.2f * med) { key = 1_000_000L + pk.frame; t = tOf(pk.pos) }
+                else continue
+            } else {
+                key = 1_000_000L + pk.frame; t = tOf(pk.pos)
+            }
+            val old = map[key]
+            if (old == null || old.strength < pk.strength) map[key] = Raw(t, pk.strength, pk.frame)
+        }
+        val keep = ArrayList<Raw>()
+        for (r in map.values.sortedByDescending { it.strength }) {
+            if (keep.none { abs(it.t - r.t) < minGapSec }) keep.add(r)
+        }
+        return keep.sortedBy { it.t }
+    }
+
+    // ---------------------------------------------------------------- lanes
+
+    /** Splits values into 4 lanes at their quartiles; equal values always share a lane. */
+    private fun lanesByThreshold(values: FloatArray): IntArray {
+        val n = values.size
+        if (n == 0) return IntArray(0)
+        val s = values.sortedArray()
+        val q1 = s[n / 4]; val q2 = s[n / 2]; val q3 = s[min(n - 1, 3 * n / 4)]
+        return IntArray(n) { i ->
+            val v = values[i]
+            (if (v >= q1) 1 else 0) + (if (v >= q2) 1 else 0) + (if (v >= q3) 1 else 0)
+        }
+    }
+
+    private fun antiRepeat(lane: IntArray): IntArray {
+        for (i in 3 until lane.size) {
+            if (lane[i] == lane[i - 1] && lane[i] == lane[i - 2] && lane[i] == lane[i - 3])
+                lane[i] = if (lane[i] < 3) lane[i] + 1 else lane[i] - 1
+        }
+        return lane
+    }
+}
