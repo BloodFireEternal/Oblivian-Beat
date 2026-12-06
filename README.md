@@ -53,7 +53,5 @@ No Spotify or streaming support: Spotify does not give apps raw audio or beat da
 - **Held notes**: sustained sung/guitar notes become long notes; hold the lane until the bar ends.
 - **Spacing**: no two notes closer than 100 ms, 170 ms in the same lane, at most 2 at once.
 - **Look**: gradient or solid notes, five palettes, five dark backgrounds (Home → Look).
-- **AI splitter (optional)**: Home → download the HT-Demucs model (~136 MB, needs internet once). Singing, Guitar and Drum then read
-  the separated vocals/guitar/drums instead of the full mix. Slow (minutes per song, once) and memory hungry; if it fails the app falls
-  back to the full-mix analysis. Not yet tested on real devices.
+- **Melody tracking**: Singing and Guitar follow one continuous pitch line through the song and cut it into notes, instead of reacting to loudness spikes. No AI, no downloads.
 - Mix-only analysis (no model) is still approximate, especially Singing and Guitar.

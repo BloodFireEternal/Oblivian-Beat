@@ -156,31 +156,35 @@ object Analyzer {
                 val flux = fluxRows(hv, 0, hv[0].size)
                 val floor = if (isStem) 0.15f else 0.3f
                 val peaks = if (sing) pickPeaks(flux, 1.7f, 10, 5, floor) else pickPeaks(flux, 1.5f, 10, 3, floor)
-                val pitch = pitchTrack(hv, k0, binHz, if (sing) 43 else 40, if (sing) 79 else 88)
-                // Linear loudness of the band over time, used to judge onsets and how long notes last.
+                val midiLo = if (sing) 43 else 40
+                val midiHi = if (sing) 79 else 88
+                // Linear loudness of the band over time.
                 val energy = FloatArray(nFrames) { f ->
                     var e = 0f
                     for (k in 0 until hv[f].size) e += if (kind == SpecKind.MID) (exp(hv[f][k]) - 1f) / 10f else hv[f][k]
                     e
                 }
-                // An onset must be a real change: a new pitch or a clear rise in loudness. This rejects
-                // the ripples that vibrato and decay put into the flux.
-                val gated = peaks.filter { pk ->
+                // Follow the melody as one continuous line (like a human ear does) instead of
+                // guessing from isolated loudness spikes, then cut that line into notes.
+                val contour = melodyContour(hv, k0, binHz, midiLo, midiHi)
+                val reattack = BooleanArray(nFrames)
+                for (pk in peaks) {
                     val f = pk.frame
-                    val before = max(0, f - 4)
-                    val after = min(nFrames - 1, f + 3)
-                    val rise = energy[after] / max(energy[before], 1e-6f)
-                    val p0 = pitch[max(0, f - 3)]
-                    val p1 = pitch[min(nFrames - 1, f + 3)]
-                    rise >= 1.4f || abs(p1 - p0) >= 1
+                    val rise = energy[min(nFrames - 1, f + 3)] / max(energy[max(0, f - 4)], 1e-6f)
+                    if (rise >= 1.4f) reattack[f] = true
                 }
-                val raws = toRaw(gated, null, if (sing) 0.12f else 0.08f, false, ::tOf)
-                val p = FloatArray(raws.size) { pitch[min(nFrames - 1, raws[it].frame + 2)].toFloat() }
-                val lanes = lanesByThreshold(p)
-                val notes = raws.mapIndexed { i, r ->
-                    val nextFrame = if (i + 1 < raws.size) raws[i + 1].frame else nFrames - 1
-                    val dur = holdDuration(energy, r.frame, nextFrame, fps)
-                    Note(r.t, lanes[i], r.strength, dur)
+                val segs = segmentContour(contour, reattack, nFrames)
+                val maxE = energy.sorted()[(nFrames * 0.95f).toInt().coerceAtMost(nFrames - 1)] + 1e-6f
+                val lanes = lanesByThreshold(FloatArray(segs.size) { segs[it].pitch })
+                val minGap = if (sing) 0.12f else 0.08f
+                val notes = ArrayList<Note>()
+                for ((i, sg) in segs.withIndex()) {
+                    val t = tOf(sg.start.toFloat())
+                    if (notes.isNotEmpty() && t - notes.last().t < minGap) continue
+                    val len = (sg.end - sg.start + 1) / fps
+                    val dur = if (len >= MIN_HOLD_SEC) len - 0.05f else 0f
+                    val strength = (energy[min(nFrames - 1, sg.start + 2)] / maxE).coerceIn(0.05f, 1f)
+                    notes.add(Note(t, lanes[i], strength, dur))
                 }
                 Pair(0f, notes)
             }
@@ -286,6 +290,119 @@ object Analyzer {
             }
         }
         return out
+    }
+
+    private class Seg(val start: Int, var end: Int, val pitch: Float)
+
+    /**
+     * Per-frame melody pitch (MIDI) or -1 where nothing is clearly sung/played. Harmonic salience over
+     * candidate pitches, a Viterbi path that prefers small pitch steps, then a loudness-based voicing gate.
+     */
+    private fun melodyContour(h: Array<FloatArray>, k0: Int, binHz: Float, midiLo: Int, midiHi: Int): IntArray {
+        val nF = h.size
+        val width = h[0].size
+        val nC = midiHi - midiLo + 1
+        val harmonics = 8
+        val bins = Array(nC) { c ->
+            val f0 = 440f * 2f.pow((midiLo + c - 69) / 12f)
+            IntArray(harmonics) { hh -> ((hh + 1) * f0 / binHz).roundToInt() - k0 }
+        }
+        val weight = FloatArray(harmonics) { 0.85f.pow(it) }
+        val sal = Array(nF) { FloatArray(nC) }
+        val best = FloatArray(nF)
+        for (f in 0 until nF) {
+            val row = h[f]
+            for (c in 0 until nC) {
+                var sum = 0f
+                for (hh in 0 until harmonics) {
+                    val kb = bins[c][hh]
+                    if (kb in 1 until width - 1) sum += max(row[kb - 1], max(row[kb], row[kb + 1])) * weight[hh]
+                }
+                sal[f][c] = sum
+            }
+            // A pitch gets credit only for standing out from the other candidates in this frame.
+            var mean = 0f
+            for (c in 0 until nC) mean += sal[f][c]
+            mean /= nC
+            for (c in 0 until nC) sal[f][c] = max(0f, sal[f][c] - mean)
+            best[f] = sal[f].max()
+        }
+        // Viterbi over pitch: staying is free, moving costs more the further it goes (octave jumps cost most).
+        val scale = (best.sorted()[(nF * 0.9f).toInt().coerceAtMost(nF - 1)] + 1e-6f)
+        val jump = 0.25f * scale
+        val score = Array(nF) { FloatArray(nC) }
+        val from = Array(nF) { IntArray(nC) }
+        for (c in 0 until nC) score[0][c] = sal[0][c]
+        for (f in 1 until nF) {
+            for (c in 0 until nC) {
+                var bs = -1e30f
+                var bp = c
+                for (q in max(0, c - 12) until min(nC, c + 13)) {
+                    val v = score[f - 1][q] - jump * min(abs(c - q), 6) / 6f * (if (abs(c - q) > 0) 1f else 0f)
+                    if (v > bs) { bs = v; bp = q }
+                }
+                score[f][c] = bs + sal[f][c]
+                from[f][c] = bp
+            }
+        }
+        val path = IntArray(nF)
+        var cur = 0
+        for (c in 1 until nC) if (score[nF - 1][c] > score[nF - 1][cur]) cur = c
+        for (f in nF - 1 downTo 0) { path[f] = cur; cur = from[f][cur] }
+        // Only frames where the chosen pitch is strong enough count as sung/played.
+        val thr = 0.3f * scale
+        val out = IntArray(nF) { f -> if (sal[f][path[f]] >= thr) midiLo + path[f] else -1 }
+        // Drop voiced blips shorter than 3 frames and fill 1-2 frame holes.
+        var f = 0
+        while (f < nF) {
+            var e = f
+            while (e < nF && (out[e] >= 0) == (out[f] >= 0)) e++
+            val len = e - f
+            if (out[f] >= 0 && len < 3) for (i in f until e) out[i] = -1
+            else if (out[f] < 0 && len <= 2 && f > 0 && e < nF) for (i in f until e) out[i] = out[f - 1]
+            f = e
+        }
+        return out
+    }
+
+    /** Cuts a melody contour into notes at pitch changes, silences and loudness re-attacks. */
+    private fun segmentContour(c: IntArray, reattack: BooleanArray, nF: Int): List<Seg> {
+        val segs = ArrayList<Seg>()
+        var start = -1
+        val recent = ArrayList<Int>()
+        var off = 0
+        var diff = 0
+        fun refPitch(): Int = recent.sorted()[recent.size / 2]
+        fun close(endFrame: Int) {
+            if (start >= 0 && endFrame - start + 1 >= 4) segs.add(Seg(start, endFrame, refPitch().toFloat()))
+            start = -1; recent.clear(); off = 0; diff = 0
+        }
+        for (f in 0 until nF) {
+            val p = c[f]
+            if (p < 0) {
+                if (start >= 0 && ++off >= 3) close(f - off)
+                continue
+            }
+            off = 0
+            if (start < 0) { start = f; recent.add(p); continue }
+            if (abs(p - refPitch()) >= 1) diff++ else diff = 0
+            if (diff >= 3) {
+                val newStart = f - 2
+                val keep = Seg(start, newStart - 1, refPitch().toFloat())
+                if (keep.end - keep.start + 1 >= 4) segs.add(keep)
+                start = newStart; recent.clear(); for (i in newStart..f) recent.add(c[i].coerceAtLeast(0)); diff = 0
+                continue
+            }
+            if (reattack[f] && f - start >= 6) {
+                segs.add(Seg(start, f - 1, refPitch().toFloat()))
+                start = f; recent.clear(); recent.add(p); diff = 0
+                continue
+            }
+            recent.add(p)
+            if (recent.size > 10) recent.removeAt(0)
+        }
+        if (start >= 0) close(nF - 1 - off)
+        return segs
     }
 
     /** Harmonic-summation pitch estimate per frame, as MIDI note numbers. */

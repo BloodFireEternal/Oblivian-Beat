@@ -67,7 +67,6 @@ import com.oblivian.beat.analysis.Analyzer
 import com.oblivian.beat.analysis.Difficulty
 import com.oblivian.beat.analysis.DifficultyFilter
 import com.oblivian.beat.analysis.Note
-import com.oblivian.beat.analysis.Separator
 import com.oblivian.beat.analysis.Target
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -123,10 +122,6 @@ private fun App() {
     var newBest by remember { mutableStateOf(false) }
     var latency by remember { mutableIntStateOf(prefs.latencyMs) }
     var look by remember { mutableStateOf(makeLook(prefs)) }
-    var modelReady by remember { mutableStateOf(ModelManager.installed(ctx)) }
-    var modelProgress by remember { mutableStateOf<Float?>(null) }
-    var modelError by remember { mutableStateOf<String?>(null) }
-    var notice by remember { mutableStateOf<String?>(null) }
 
     val pickSong = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
@@ -150,35 +145,9 @@ private fun App() {
             screen = Screen.LOADING; progress = 0f; error = null; status = "Opening the song…"
             try {
                 val audio = withContext(Dispatchers.Default) { AudioDecoder.decode(ctx, uri) { progress = it * 0.3f } }
-                var method = if (stem != null) "stem" else if (mode != Target.RHYTHM && modelReady) "ai" else "dsp"
-                var key = ChartCache.key(stem ?: uri, mode, method)
+                val method = if (stem != null) "stem" else "dsp"
+                val key = ChartCache.key(stem ?: uri, mode, method)
                 var analysis = ChartCache.load(ctx, key)
-                if (analysis == null && method == "ai") {
-                    try {
-                        status = "Splitting vocals, guitar and drums with AI… keep the screen on"
-                        val stems = withContext(Dispatchers.Default) {
-                            OnnxStemModel(ctx).use { m ->
-                                Separator.separate(audio.pcm, audio.channels, audio.sampleRate, m, setOf("vocals", "guitar", "drums")) { d, t ->
-                                    progress = 0.3f + 0.5f * d / t
-                                }
-                            }
-                        }
-                        status = "Reading the notes…"
-                        val parts = listOf("vocals" to Target.SINGING, "guitar" to Target.GUITAR, "drums" to Target.DRUM)
-                        for ((i, p) in parts.withIndex()) {
-                            val st = stems.getValue(p.first)
-                            val a = withContext(Dispatchers.Default) { Analyzer.analyze(st.pcm, 2, st.sampleRate, p.second, isStem = true) }
-                            ChartCache.save(ctx, ChartCache.key(uri, p.second, "ai"), a)
-                            if (p.second == mode) analysis = a
-                            progress = 0.8f + 0.2f * (i + 1) / parts.size
-                        }
-                    } catch (e: Throwable) {
-                        notice = "The AI splitter failed (${e.message ?: e.javaClass.simpleName}), so this chart was read from the full mix."
-                        method = "dsp"
-                        key = ChartCache.key(uri, mode, method)
-                        analysis = ChartCache.load(ctx, key)
-                    }
-                }
                 if (analysis == null) {
                     status = "Reading the ${mode.label.lowercase()}…"
                     val source = if (stem != null) withContext(Dispatchers.Default) { AudioDecoder.decode(ctx, stem) } else audio
@@ -203,19 +172,6 @@ private fun App() {
         }
     }
 
-    fun downloadModel() {
-        modelError = null; modelProgress = 0f
-        scope.launch {
-            try {
-                withContext(Dispatchers.IO) { ModelManager.download(ctx) { modelProgress = it } }
-                modelReady = true
-            } catch (e: Throwable) {
-                modelError = e.message ?: "Download failed"
-            }
-            modelProgress = null
-        }
-    }
-
     val scheme = darkColorScheme(
         primary = look.palette.accent, onPrimary = Color.White, background = look.bg.bottom, surface = look.bg.bottom,
         onBackground = Color.White, onSurface = Color.White
@@ -225,9 +181,7 @@ private fun App() {
     when (screen) {
         Screen.HOME -> HomeScreen(
             songName = songName, stemName = stemName, target = target, difficulty = difficulty,
-            latency = latency, error = error, notice = notice, look = look,
-            modelReady = modelReady, modelProgress = modelProgress, modelError = modelError,
-            onDownloadModel = { downloadModel() }, onRemoveModel = { ModelManager.remove(ctx); modelReady = false },
+            latency = latency, error = error, look = look,
             onLook = { g, p, b ->
                 prefs.gradient = g; prefs.palette = p; prefs.background = b
                 look = makeLook(prefs)
@@ -313,8 +267,7 @@ private fun Choice(label: String, selected: Boolean, onClick: () -> Unit, modifi
 @Composable
 private fun HomeScreen(
     songName: String, stemName: String, target: Target, difficulty: Difficulty, latency: Int, error: String?,
-    notice: String?, look: Look, modelReady: Boolean, modelProgress: Float?, modelError: String?,
-    onDownloadModel: () -> Unit, onRemoveModel: () -> Unit, onLook: (Boolean, Int, Int) -> Unit,
+    look: Look, onLook: (Boolean, Int, Int) -> Unit,
     onPickSong: () -> Unit, onPickStem: () -> Unit, onClearStem: () -> Unit,
     onTarget: (Target) -> Unit, onDifficulty: (Difficulty) -> Unit,
     onPlay: () -> Unit, onCalibrate: () -> Unit
@@ -352,31 +305,6 @@ private fun HomeScreen(
         Button(onClick = onPlay, enabled = songName.isNotEmpty(), modifier = Modifier.fillMaxWidth().height(52.dp)) {
             Text("Play", fontSize = 18.sp)
         }
-
-        if (notice != null) {
-            Spacer(Modifier.height(12.dp))
-            Text(notice, color = Color(0xFFFFC23D), fontSize = 13.sp)
-        }
-
-        Spacer(Modifier.height(28.dp))
-        Text("Smarter Singing, Guitar and Drum", fontWeight = FontWeight.SemiBold)
-        Text(
-            "An AI splitter separates vocals, guitar and drums from the song first, so the notes follow the real part. " +
-                "One-time download of about ${ModelManager.SIZE_MB} MB. Splitting a song takes a few minutes, needs a lot of memory, " +
-                "and happens once per song.",
-            color = Color.Gray, fontSize = 13.sp
-        )
-        Spacer(Modifier.height(8.dp))
-        if (modelProgress != null) {
-            LinearProgressIndicator(progress = { modelProgress }, modifier = Modifier.fillMaxWidth())
-            Text("Downloading ${(modelProgress * 100).roundToInt()}%", color = Color.Gray, fontSize = 13.sp)
-        } else if (modelReady) {
-            Text("AI splitter installed. Used automatically for Singing, Guitar and Drum.", fontSize = 13.sp)
-            OutlinedButton(onClick = onRemoveModel) { Text("Remove it") }
-        } else {
-            OutlinedButton(onClick = onDownloadModel) { Text("Download AI splitter (${ModelManager.SIZE_MB} MB)") }
-        }
-        if (modelError != null) Text(modelError, color = Color(0xFFFF6B6B), fontSize = 13.sp)
 
         Spacer(Modifier.height(28.dp))
         LookPicker(look, onLook)
