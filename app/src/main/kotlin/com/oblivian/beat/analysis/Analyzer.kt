@@ -247,7 +247,11 @@ object Analyzer {
                     val rm = hypot(rre, rim)
                     if (kind == SpecKind.CENTER) {
                         // Vocals sit in the middle: only what both channels share survives.
-                        min(lm, rm)
+                        // Phase counts too: identical (centred) content keeps full strength, content that differs
+                        // between the channels is cut hard.
+                        val diff = hypot(lre - rre, lim - rim)
+                        val same = (1f - diff / (lm + rm + 1e-9f)).coerceIn(0f, 1f)
+                        mid * same * same * same
                     } else {
                         // Center-panned sources (vocals, kick, bass) cancel; hard-panned guitars survive.
                         max(lm, rm) - 0.9f * min(lm, rm)

@@ -56,3 +56,9 @@ No Spotify or streaming support: Spotify does not give apps raw audio or beat da
 - **Melody tracking**: Singing and Guitar follow one continuous pitch line through the song and cut it into notes, instead of reacting to loudness spikes. No AI, no downloads.
 - **Filter cascade**: a vocal/guitar stereo filter, then a rhythm filter (harmonic/percussive split) so drums are removed before the melody is tracked. No AI.
 - Mix-only analysis (no model) is still approximate, especially Singing and Guitar.
+
+## Checking the note detection
+
+`tools/bench/` mixes free solo-voice and guitar clips into a music track at several loudness levels and scores
+how many of the clean-clip notes survive (`make_mixes.py`, then `score.sh`). `tools/RealCheck.kt` runs all four
+modes on any raw 44.1 kHz stereo file. Difficulty is relative: Easy keeps ~40% of the song's own notes, Expert all.

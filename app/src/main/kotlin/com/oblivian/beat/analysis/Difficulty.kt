@@ -2,20 +2,21 @@ package com.oblivian.beat.analysis
 
 import kotlin.math.ceil
 
-enum class Difficulty(val label: String, val notesPerSecond: Float) {
-    EASY("Easy", 1.5f), NORMAL("Normal", 3f), HARD("Hard", 5f), EXPERT("Expert", 99f)
+/** [keep] is the share of the song's own notes that stay, so calm songs are not stripped bare on Easy. */
+enum class Difficulty(val label: String, val keep: Float) {
+    EASY("Easy", 0.4f), NORMAL("Normal", 0.65f), HARD("Hard", 0.85f), EXPERT("Expert", 1f)
 }
 
 object DifficultyFilter {
-    /** Keeps the strongest notes in every 2 second window so quiet details drop out first. */
+    /** In every 2 second window keeps the strongest share of notes, so quiet details drop out first. */
     fun apply(notes: List<Note>, d: Difficulty): List<Note> {
-        if (d.notesPerSecond >= 99f) return notes
+        if (d.keep >= 1f) return notes
         val window = 2f
-        val keepPer = ceil(d.notesPerSecond * window).toInt()
         val kept = ArrayList<Note>()
         for ((_, group) in notes.groupBy { (it.t / window).toInt() }) {
-            kept.addAll(group.sortedByDescending { it.strength }.take(keepPer))
+            val n = maxOf(1, ceil(group.size * d.keep).toInt())
+            kept.addAll(group.sortedByDescending { it.strength }.take(n))
         }
-        return NoteCleanup.apply(kept)
+        return NoteCleanup.apply(kept.sortedBy { it.t })
     }
 }
