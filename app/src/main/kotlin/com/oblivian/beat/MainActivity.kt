@@ -10,6 +10,14 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.layout.size
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.input.pointer.changedToUp
+import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -59,24 +67,23 @@ import com.oblivian.beat.analysis.Analyzer
 import com.oblivian.beat.analysis.Difficulty
 import com.oblivian.beat.analysis.DifficultyFilter
 import com.oblivian.beat.analysis.Note
+import com.oblivian.beat.analysis.Separator
 import com.oblivian.beat.analysis.Target
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
+import kotlin.math.sin
+import kotlin.random.Random
 import kotlin.math.roundToInt
 
-private val LaneColors = listOf(Color(0xFFE5484D), Color(0xFFF5A524), Color(0xFF3DD68C), Color(0xFF4C9AFF))
-private val Bg = Color(0xFF0B0B14)
 private const val FALL_SEC = 1.7f
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme(primary = Color(0xFFB4231F), background = Bg, surface = Bg)) {
-                Box(Modifier.fillMaxSize().background(Bg)) { App() }
-            }
+            App()
         }
     }
 }
@@ -115,6 +122,11 @@ private fun App() {
     var finished by remember { mutableStateOf<GameState?>(null) }
     var newBest by remember { mutableStateOf(false) }
     var latency by remember { mutableIntStateOf(prefs.latencyMs) }
+    var look by remember { mutableStateOf(makeLook(prefs)) }
+    var modelReady by remember { mutableStateOf(ModelManager.installed(ctx)) }
+    var modelProgress by remember { mutableStateOf<Float?>(null) }
+    var modelError by remember { mutableStateOf<String?>(null) }
+    var notice by remember { mutableStateOf<String?>(null) }
 
     val pickSong = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
@@ -138,23 +150,50 @@ private fun App() {
             screen = Screen.LOADING; progress = 0f; error = null; status = "Opening the song…"
             try {
                 val audio = withContext(Dispatchers.Default) { AudioDecoder.decode(ctx, uri) { progress = it * 0.3f } }
-                val key = ChartCache.key(stem ?: uri, mode)
+                var method = if (stem != null) "stem" else if (mode != Target.RHYTHM && modelReady) "ai" else "dsp"
+                var key = ChartCache.key(stem ?: uri, mode, method)
                 var analysis = ChartCache.load(ctx, key)
+                if (analysis == null && method == "ai") {
+                    try {
+                        status = "Splitting vocals, guitar and drums with AI… keep the screen on"
+                        val stems = withContext(Dispatchers.Default) {
+                            OnnxStemModel(ctx).use { m ->
+                                Separator.separate(audio.pcm, audio.channels, audio.sampleRate, m, setOf("vocals", "guitar", "drums")) { d, t ->
+                                    progress = 0.3f + 0.5f * d / t
+                                }
+                            }
+                        }
+                        status = "Reading the notes…"
+                        val parts = listOf("vocals" to Target.SINGING, "guitar" to Target.GUITAR, "drums" to Target.DRUM)
+                        for ((i, p) in parts.withIndex()) {
+                            val st = stems.getValue(p.first)
+                            val a = withContext(Dispatchers.Default) { Analyzer.analyze(st.pcm, 2, st.sampleRate, p.second, isStem = true) }
+                            ChartCache.save(ctx, ChartCache.key(uri, p.second, "ai"), a)
+                            if (p.second == mode) analysis = a
+                            progress = 0.8f + 0.2f * (i + 1) / parts.size
+                        }
+                    } catch (e: Throwable) {
+                        notice = "The AI splitter failed (${e.message ?: e.javaClass.simpleName}), so this chart was read from the full mix."
+                        method = "dsp"
+                        key = ChartCache.key(uri, mode, method)
+                        analysis = ChartCache.load(ctx, key)
+                    }
+                }
                 if (analysis == null) {
                     status = "Reading the ${mode.label.lowercase()}…"
                     val source = if (stem != null) withContext(Dispatchers.Default) { AudioDecoder.decode(ctx, stem) } else audio
                     progress = 0.3f
                     analysis = withContext(Dispatchers.Default) {
-                        Analyzer.analyze(source.pcm, source.channels, source.sampleRate, mode) { progress = 0.3f + 0.7f * it }
+                        Analyzer.analyze(source.pcm, source.channels, source.sampleRate, mode, isStem = stem != null) { progress = 0.3f + 0.7f * it }
                     }
                     ChartCache.save(ctx, key, analysis)
                 }
-                val notes = DifficultyFilter.apply(analysis.notes, level)
+                val notes = DifficultyFilter.apply(analysis!!.notes, level)
                 if (notes.size < 5) {
                     error = "Found almost no ${mode.label.lowercase()} notes in this song. Try another mode."
                     screen = Screen.HOME
                 } else {
-                    session = Session(audio, analysis, notes, "$key-${level.name}")
+                    session = Session(audio, analysis!!, notes, "$key-${level.name}")
                     screen = Screen.GAME
                 }
             } catch (e: Throwable) {
@@ -164,10 +203,35 @@ private fun App() {
         }
     }
 
+    fun downloadModel() {
+        modelError = null; modelProgress = 0f
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { ModelManager.download(ctx) { modelProgress = it } }
+                modelReady = true
+            } catch (e: Throwable) {
+                modelError = e.message ?: "Download failed"
+            }
+            modelProgress = null
+        }
+    }
+
+    val scheme = darkColorScheme(
+        primary = look.palette.accent, onPrimary = Color.White, background = look.bg.bottom, surface = look.bg.bottom,
+        onBackground = Color.White, onSurface = Color.White
+    )
+    MaterialTheme(colorScheme = scheme) {
+    Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(look.bg.top, look.bg.bottom)))) {
     when (screen) {
         Screen.HOME -> HomeScreen(
             songName = songName, stemName = stemName, target = target, difficulty = difficulty,
-            latency = latency, error = error,
+            latency = latency, error = error, notice = notice, look = look,
+            modelReady = modelReady, modelProgress = modelProgress, modelError = modelError,
+            onDownloadModel = { downloadModel() }, onRemoveModel = { ModelManager.remove(ctx); modelReady = false },
+            onLook = { g, p, b ->
+                prefs.gradient = g; prefs.palette = p; prefs.background = b
+                look = makeLook(prefs)
+            },
             onPickSong = { pickSong.launch(arrayOf("audio/*")) },
             onPickStem = { pickStem.launch(arrayOf("audio/*")) },
             onClearStem = { stemUri = null; stemName = "" },
@@ -189,7 +253,7 @@ private fun App() {
         Screen.GAME -> {
             val s = session!!
             GameScreen(
-                session = s, latencyMs = latency,
+                session = s, latencyMs = latency, look = look,
                 onFinish = { g ->
                     val best = prefs.best(s.key)
                     newBest = g.score > best
@@ -211,7 +275,7 @@ private fun App() {
                 Text("${target.label} · ${difficulty.label}", color = Color.Gray)
                 Spacer(Modifier.height(8.dp))
                 Text("${g.score}", fontSize = 56.sp, fontWeight = FontWeight.Bold)
-                if (newBest) Text("New best!", color = LaneColors[1], fontSize = 18.sp)
+                if (newBest) Text("New best!", color = look.palette.accent, fontSize = 18.sp)
                 else Text("Best ${prefs.best(s.key)}", color = Color.Gray)
                 Spacer(Modifier.height(16.dp))
                 Text("${(g.accuracy * 100).roundToInt()}% accuracy · max combo ${g.maxCombo}")
@@ -226,6 +290,8 @@ private fun App() {
         Screen.CALIBRATE -> CalibrateScreen(
             onDone = { ms -> if (ms != null) { prefs.latencyMs = ms; latency = ms }; screen = Screen.HOME }
         )
+    }
+    }
     }
 }
 
@@ -247,6 +313,8 @@ private fun Choice(label: String, selected: Boolean, onClick: () -> Unit, modifi
 @Composable
 private fun HomeScreen(
     songName: String, stemName: String, target: Target, difficulty: Difficulty, latency: Int, error: String?,
+    notice: String?, look: Look, modelReady: Boolean, modelProgress: Float?, modelError: String?,
+    onDownloadModel: () -> Unit, onRemoveModel: () -> Unit, onLook: (Boolean, Int, Int) -> Unit,
     onPickSong: () -> Unit, onPickStem: () -> Unit, onClearStem: () -> Unit,
     onTarget: (Target) -> Unit, onDifficulty: (Difficulty) -> Unit,
     onPlay: () -> Unit, onCalibrate: () -> Unit
@@ -285,10 +353,38 @@ private fun HomeScreen(
             Text("Play", fontSize = 18.sp)
         }
 
+        if (notice != null) {
+            Spacer(Modifier.height(12.dp))
+            Text(notice, color = Color(0xFFFFC23D), fontSize = 13.sp)
+        }
+
+        Spacer(Modifier.height(28.dp))
+        Text("Smarter Singing, Guitar and Drum", fontWeight = FontWeight.SemiBold)
+        Text(
+            "An AI splitter separates vocals, guitar and drums from the song first, so the notes follow the real part. " +
+                "One-time download of about ${ModelManager.SIZE_MB} MB. Splitting a song takes a few minutes, needs a lot of memory, " +
+                "and happens once per song.",
+            color = Color.Gray, fontSize = 13.sp
+        )
+        Spacer(Modifier.height(8.dp))
+        if (modelProgress != null) {
+            LinearProgressIndicator(progress = { modelProgress }, modifier = Modifier.fillMaxWidth())
+            Text("Downloading ${(modelProgress * 100).roundToInt()}%", color = Color.Gray, fontSize = 13.sp)
+        } else if (modelReady) {
+            Text("AI splitter installed. Used automatically for Singing, Guitar and Drum.", fontSize = 13.sp)
+            OutlinedButton(onClick = onRemoveModel) { Text("Remove it") }
+        } else {
+            OutlinedButton(onClick = onDownloadModel) { Text("Download AI splitter (${ModelManager.SIZE_MB} MB)") }
+        }
+        if (modelError != null) Text(modelError, color = Color(0xFFFF6B6B), fontSize = 13.sp)
+
+        Spacer(Modifier.height(28.dp))
+        LookPicker(look, onLook)
+
         Spacer(Modifier.height(28.dp))
         Text("Optional", fontWeight = FontWeight.SemiBold)
         Text(
-            "Singing and Guitar work best on a separated stem (vocals-only or guitar-only file). " +
+            "If you already have a separated stem, Singing and Guitar work best on it (vocals-only or guitar-only file). " +
                 "Pick it here to read notes from it while the full song plays.",
             color = Color.Gray, fontSize = 13.sp
         )
@@ -304,11 +400,13 @@ private fun HomeScreen(
 }
 
 @Composable
-private fun GameScreen(session: Session, latencyMs: Int, onFinish: (GameState) -> Unit, onQuit: () -> Unit) {
+private fun GameScreen(session: Session, latencyMs: Int, look: Look, onFinish: (GameState) -> Unit, onQuit: () -> Unit) {
     val state = remember { GameState(session.notes) }
     val player = remember { SongPlayer(session.audio.pcm, session.audio.channels, session.audio.sampleRate) }
     var frame by remember { mutableLongStateOf(0L) }
     val flash = remember { FloatArray(4) { -10f } }
+    val down = remember { BooleanArray(4) }
+    val sparks = remember { ArrayList<Spark>() }
     val view = LocalView.current
     val latency = latencyMs / 1000f
     val endAt = session.audio.durationSec + player.leadInSec + 1f
@@ -324,7 +422,9 @@ private fun GameScreen(session: Session, latencyMs: Int, onFinish: (GameState) -
         while (true) {
             withFrameNanos { frame = it }
             val pos = player.positionSec()
-            state.update(pos - player.leadInSec - latency)
+            val now = pos - player.leadInSec - latency
+            state.update(now)
+            sparks.removeAll { now - it.born > 0.6f }
             if (pos > endAt) { onFinish(state); break }
         }
     }
@@ -343,6 +443,8 @@ private fun GameScreen(session: Session, latencyMs: Int, onFinish: (GameState) -
         Box(Modifier.weight(1f).fillMaxWidth()) {
             Canvas(
                 Modifier.fillMaxSize().pointerInput(Unit) {
+                    val holds = HashMap<PointerId, Tile>()
+                    val lanes = HashMap<PointerId, Int>()
                     awaitPointerEventScope {
                         while (true) {
                             val event = awaitPointerEvent()
@@ -350,8 +452,26 @@ private fun GameScreen(session: Session, latencyMs: Int, onFinish: (GameState) -
                                 if (c.changedToDown()) {
                                     val lane = (c.position.x / size.width * 4).toInt().coerceIn(0, 3)
                                     val t = player.positionSec() - player.leadInSec - latency
-                                    state.tap(lane, t)
+                                    val hit = state.tap(lane, t)
                                     flash[lane] = t
+                                    down[lane] = true
+                                    lanes[c.id] = lane
+                                    if (hit != null) {
+                                        if (hit.isHold) holds[c.id] = hit
+                                        val hy = size.height * 0.82f
+                                        val col = look.noteColor(lane, 1f)
+                                        val cx = (lane + 0.5f) * size.width / 4f
+                                        repeat(8) {
+                                            val ang = Random.nextFloat() * 3.1416f
+                                            val sp = 80f + Random.nextFloat() * 220f
+                                            sparks.add(Spark(cx, hy, kotlin.math.cos(ang) * sp * 0.7f, -kotlin.math.sin(ang) * sp, t, col))
+                                        }
+                                    }
+                                    c.consume()
+                                } else if (c.changedToUp()) {
+                                    val t = player.positionSec() - player.leadInSec - latency
+                                    holds.remove(c.id)?.let { state.release(it, t) }
+                                    lanes.remove(c.id)?.let { down[it] = lanes.values.contains(it) }
                                     c.consume()
                                 }
                             }
@@ -361,34 +481,34 @@ private fun GameScreen(session: Session, latencyMs: Int, onFinish: (GameState) -
             ) {
                 @Suppress("UNUSED_VARIABLE") val tick = frame // redraw every frame
                 val now = player.positionSec() - player.leadInSec - latency
-                val w = size.width
                 val h = size.height
-                val laneW = w / 4f
                 val hitY = h * 0.82f
-                for (l in 0..3) {
-                    val since = now - flash[l]
-                    val glow = if (since in 0f..0.15f) 0.28f * (1f - since / 0.15f) else 0f
-                    drawRect(LaneColors[l].copy(alpha = 0.06f + glow), Offset(l * laneW, 0f), Size(laneW, h))
-                    if (l > 0) drawRect(Color.White.copy(alpha = 0.08f), Offset(l * laneW - 1f, 0f), Size(2f, h))
-                }
-                drawRect(Color.White.copy(alpha = 0.55f), Offset(0f, hitY - 2f), Size(w, 4f))
-                val tileH = h * 0.065f
+                val tileH = h * 0.06f
+                drawBackdrop(look, now, 0.5f + 0.5f * sin(now * 1.6f))
+                drawLaneLines(look, hitY, flash, now)
+                drawHitLine(look, hitY)
+                drawPads(look, hitY, flash, down, now)
                 for (tile in state.tiles) {
                     val dt = tile.note.t - now
                     if (dt > FALL_SEC) break
-                    if (dt < -0.3f || tile.state == 1) continue
-                    val y = hitY - dt / FALL_SEC * hitY
-                    val color = if (tile.state == 2) Color.Gray.copy(alpha = 0.35f) else LaneColors[tile.note.lane]
-                    drawRoundRect(
-                        color, Offset(tile.note.lane * laneW + 8f, y - tileH / 2f),
-                        Size(laneW - 16f, tileH), CornerRadius(14f, 14f)
-                    )
+                    if (tile.state == 1 || tile.end - now < -0.3f) continue
+                    val holdPx = tile.note.dur / FALL_SEC * hitY
+                    if (tile.state == 3) {
+                        val left = ((tile.end - now) / FALL_SEC * hitY).coerceAtLeast(0f)
+                        drawNote(look, tile.note.lane, hitY, hitY, tileH, left, 3)
+                        drawBurst(look, tile.note.lane, hitY, (now * 6f) % 0.3f)
+                    } else {
+                        val y = hitY - dt / FALL_SEC * hitY
+                        drawNote(look, tile.note.lane, y, hitY, tileH, holdPx, tile.state)
+                    }
                 }
+                for (l in 0..3) drawBurst(look, l, hitY, now - flash[l])
+                drawSparks(sparks, now)
             }
             if (songTime(player, latency) - state.lastJudgeTime < 0.5f) {
                 Text(
                     state.lastJudge, Modifier.align(Alignment.Center), fontSize = 28.sp, fontWeight = FontWeight.Bold,
-                    color = if (state.lastJudge == "Miss") Color(0xFFFF6B6B) else Color.White
+                    color = if (state.lastJudge == "Miss" || state.lastJudge == "Dropped") Color(0xFFFF6B6B) else Color.White
                 )
             }
         }
@@ -460,6 +580,54 @@ private fun CalibrateScreen(onDone: (Int?) -> Unit) {
             Button(onClick = { onDone(r) }) { Text("Save") }
             Spacer(Modifier.height(8.dp))
             OutlinedButton(onClick = { onDone(null) }) { Text("Discard") }
+        }
+    }
+}
+
+@Composable
+private fun LookPicker(look: Look, onLook: (Boolean, Int, Int) -> Unit) {
+    val pi = Palettes.indexOf(look.palette)
+    val bi = Backgrounds.indexOf(look.bg)
+    Text("Look", fontWeight = FontWeight.SemiBold)
+    Spacer(Modifier.height(8.dp))
+    Canvas(Modifier.fillMaxWidth().height(150.dp).clip(androidx.compose.foundation.shape.RoundedCornerShape(16.dp))) {
+        drawBackdrop(look, 0f, 0.5f)
+        val hitY = size.height * 0.85f
+        val th = size.height * 0.12f
+        drawHitLine(look, hitY)
+        drawNote(look, 0, hitY * 0.78f, hitY, th, 0f, 0)
+        drawNote(look, 1, hitY * 0.5f, hitY, th, hitY * 0.3f, 0)
+        drawNote(look, 2, hitY * 0.95f, hitY, th, 0f, 0)
+        drawNote(look, 3, hitY * 0.35f, hitY, th, 0f, 0)
+        drawNote(look, 3, hitY * 0.9f, hitY, th, 0f, 0)
+    }
+    Spacer(Modifier.height(10.dp))
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Choice("Gradient", look.gradient, { onLook(true, pi, bi) }, Modifier.weight(1f))
+        Choice("Solid", !look.gradient, { onLook(false, pi, bi) }, Modifier.weight(1f))
+    }
+    Spacer(Modifier.height(10.dp))
+    Text("Notes", color = Color.Gray, fontSize = 13.sp)
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        for ((i, p) in Palettes.withIndex()) {
+            Box(
+                Modifier.size(38.dp).clip(CircleShape)
+                    .background(Brush.horizontalGradient(p.lanes))
+                    .border(if (i == pi) 3.dp else 0.dp, Color.White, CircleShape)
+                    .clickable { onLook(look.gradient, i, bi) }
+            )
+        }
+    }
+    Spacer(Modifier.height(10.dp))
+    Text("Background", color = Color.Gray, fontSize = 13.sp)
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        for ((i, b) in Backgrounds.withIndex()) {
+            Box(
+                Modifier.size(38.dp).clip(CircleShape)
+                    .background(Brush.verticalGradient(listOf(b.top, b.bottom)))
+                    .border(if (i == bi) 3.dp else 1.dp, if (i == bi) Color.White else Color.Gray, CircleShape)
+                    .clickable { onLook(look.gradient, pi, i) }
+            )
         }
     }
 }

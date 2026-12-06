@@ -15,16 +15,26 @@ class Prefs(ctx: Context) {
     var latencyMs: Int
         get() = sp.getInt("latencyMs", 0)
         set(v) { sp.edit().putInt("latencyMs", v).apply() }
+    var gradient: Boolean
+        get() = sp.getBoolean("gradient", true)
+        set(v) { sp.edit().putBoolean("gradient", v).apply() }
+    var palette: Int
+        get() = sp.getInt("palette", 0)
+        set(v) { sp.edit().putInt("palette", v).apply() }
+    var background: Int
+        get() = sp.getInt("background", 0)
+        set(v) { sp.edit().putInt("background", v).apply() }
     fun best(key: String): Int = sp.getInt("best_$key", 0)
     fun saveBest(key: String, score: Int) { if (score > best(key)) sp.edit().putInt("best_$key", score).apply() }
 }
 
 /** Analysis results are cached so a song is only analyzed once per mode. */
 object ChartCache {
-    private const val VERSION = 1
+    private const val VERSION = 2
 
-    fun key(uri: Uri, target: Target): String =
-        Integer.toHexString("$uri|${target.name}|v$VERSION".hashCode())
+    /** [method] is "ai" for charts read from separated stems and "dsp" for charts read from the full mix. */
+    fun key(uri: Uri, target: Target, method: String): String =
+        Integer.toHexString("$uri|${target.name}|$method|v$VERSION".hashCode())
 
     private fun file(ctx: Context, key: String) = File(File(ctx.filesDir, "charts").apply { mkdirs() }, "$key.json")
 
@@ -36,7 +46,7 @@ object ChartCache {
             val notes = ArrayList<Note>(arr.length())
             for (i in 0 until arr.length()) {
                 val a = arr.getJSONArray(i)
-                notes.add(Note(a.getDouble(0).toFloat(), a.getInt(1), a.getDouble(2).toFloat()))
+                notes.add(Note(a.getDouble(0).toFloat(), a.getInt(1), a.getDouble(2).toFloat(), if (a.length() > 3) a.getDouble(3).toFloat() else 0f))
             }
             Analysis(Target.valueOf(o.getString("target")), o.getDouble("bpm").toFloat(), o.getDouble("dur").toFloat(), notes)
         }
@@ -45,7 +55,7 @@ object ChartCache {
     fun save(ctx: Context, key: String, a: Analysis) {
         try {
             val arr = JSONArray()
-            for (n in a.notes) arr.put(JSONArray().put(n.t.toDouble()).put(n.lane).put(n.strength.toDouble()))
+            for (n in a.notes) arr.put(JSONArray().put(n.t.toDouble()).put(n.lane).put(n.strength.toDouble()).put(n.dur.toDouble()))
             val o = JSONObject().put("target", a.target.name).put("bpm", a.bpm.toDouble())
                 .put("dur", a.durationSec.toDouble()).put("notes", arr)
             file(ctx, key).writeText(o.toString())

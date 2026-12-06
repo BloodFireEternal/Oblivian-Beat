@@ -16,6 +16,6 @@ object DifficultyFilter {
         for ((_, group) in notes.groupBy { (it.t / window).toInt() }) {
             kept.addAll(group.sortedByDescending { it.strength }.take(keepPer))
         }
-        return kept.sortedBy { it.t }
+        return NoteCleanup.apply(kept)
     }
 }

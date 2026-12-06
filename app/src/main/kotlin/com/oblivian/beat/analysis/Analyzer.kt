@@ -18,7 +18,8 @@ enum class Target(val label: String, val hint: String) {
     GUITAR("Guitar", "Guitar notes, favors panned guitars (best effort)")
 }
 
-data class Note(val t: Float, val lane: Int, val strength: Float)
+/** [dur] > 0 makes this a held note that lasts that many seconds. */
+data class Note(val t: Float, val lane: Int, val strength: Float, val dur: Float = 0f)
 data class Analysis(val target: Target, val bpm: Float, val durationSec: Float, val notes: List<Note>)
 
 /**
@@ -39,6 +40,7 @@ object Analyzer {
     /** pcm is interleaved 16-bit with [channels] 1 or 2. */
     fun analyze(
         pcm: ShortArray, channels: Int, sampleRate: Int, target: Target,
+        isStem: Boolean = false,
         onProgress: (Float) -> Unit = {}
     ): Analysis {
         val factor = max(1, (sampleRate / 22050.0).roundToInt())
@@ -67,9 +69,11 @@ object Analyzer {
         val fps = sr2.toFloat() / H
         fun tOf(pos: Float) = (pos * H + N / 2f) / sr2
 
-        val kind = when (target) {
-            Target.GUITAR -> SpecKind.PANNED
-            Target.SINGING -> SpecKind.CENTER
+        // On a separated stem the instrument is already isolated, so stereo tricks are not needed.
+        val kind = when {
+            isStem -> SpecKind.MID
+            target == Target.GUITAR -> SpecKind.PANNED
+            target == Target.SINGING -> SpecKind.CENTER
             else -> SpecKind.MID
         }
         val spec = spectrogram(left, right, stereo, nFrames, kmax, kind) { onProgress(it * 0.8f) }
@@ -150,16 +154,39 @@ object Analyzer {
                 // A median over time keeps sustained tones and removes short transients (drums).
                 val hv = timeMedian(lg, k0, k1, if (sing) 4 else 3)
                 val flux = fluxRows(hv, 0, hv[0].size)
-                val peaks = if (sing) pickPeaks(flux, 1.7f, 10, 5, 0.3f) else pickPeaks(flux, 1.5f, 10, 3, 0.3f)
+                val floor = if (isStem) 0.15f else 0.3f
+                val peaks = if (sing) pickPeaks(flux, 1.7f, 10, 5, floor) else pickPeaks(flux, 1.5f, 10, 3, floor)
                 val pitch = pitchTrack(hv, k0, binHz, if (sing) 43 else 40, if (sing) 79 else 88)
-                val raws = toRaw(peaks, null, if (sing) 0.11f else 0.07f, false, ::tOf)
+                // Linear loudness of the band over time, used to judge onsets and how long notes last.
+                val energy = FloatArray(nFrames) { f ->
+                    var e = 0f
+                    for (k in 0 until hv[f].size) e += if (kind == SpecKind.MID) (exp(hv[f][k]) - 1f) / 10f else hv[f][k]
+                    e
+                }
+                // An onset must be a real change: a new pitch or a clear rise in loudness. This rejects
+                // the ripples that vibrato and decay put into the flux.
+                val gated = peaks.filter { pk ->
+                    val f = pk.frame
+                    val before = max(0, f - 4)
+                    val after = min(nFrames - 1, f + 3)
+                    val rise = energy[after] / max(energy[before], 1e-6f)
+                    val p0 = pitch[max(0, f - 3)]
+                    val p1 = pitch[min(nFrames - 1, f + 3)]
+                    rise >= 1.4f || abs(p1 - p0) >= 1
+                }
+                val raws = toRaw(gated, null, if (sing) 0.12f else 0.08f, false, ::tOf)
                 val p = FloatArray(raws.size) { pitch[min(nFrames - 1, raws[it].frame + 2)].toFloat() }
                 val lanes = lanesByThreshold(p)
-                Pair(0f, raws.mapIndexed { i, r -> Note(r.t, lanes[i], r.strength) })
+                val notes = raws.mapIndexed { i, r ->
+                    val nextFrame = if (i + 1 < raws.size) raws[i + 1].frame else nFrames - 1
+                    val dur = holdDuration(energy, r.frame, nextFrame, fps)
+                    Note(r.t, lanes[i], r.strength, dur)
+                }
+                Pair(0f, notes)
             }
         }
         onProgress(1f)
-        return Analysis(target, result.first, duration, result.second.sortedBy { it.t })
+        return Analysis(target, result.first, duration, NoteCleanup.apply(result.second))
     }
 
 
@@ -288,6 +315,25 @@ object Analyzer {
         }
         return out
     }
+
+    /**
+     * How long a note keeps sounding after its onset, or 0 if it is short. The note is over when the
+     * loudness falls well below its level just after the attack, or when the next note starts.
+     */
+    private fun holdDuration(energy: FloatArray, frame: Int, nextFrame: Int, fps: Float): Float {
+        val n = energy.size
+        if (frame + 6 >= n) return 0f
+        var ref = 0f
+        for (f in frame + 1..min(n - 1, frame + 4)) ref = max(ref, energy[f])
+        if (ref <= 0f) return 0f
+        val limit = min(min(n - 1, nextFrame - 2), frame + (6f * fps).toInt())
+        var end = frame + 4
+        while (end < limit && energy[end + 1] >= 0.35f * ref) end++
+        val dur = (end - frame) / fps
+        return if (dur >= MIN_HOLD_SEC) dur else 0f
+    }
+
+    const val MIN_HOLD_SEC = 0.45f
 
     // ---------------------------------------------------------------- peaks and grid
 
