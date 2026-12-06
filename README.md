@@ -54,4 +54,5 @@ No Spotify or streaming support: Spotify does not give apps raw audio or beat da
 - **Spacing**: no two notes closer than 100 ms, 170 ms in the same lane, at most 2 at once.
 - **Look**: gradient or solid notes, five palettes, five dark backgrounds (Home → Look).
 - **Melody tracking**: Singing and Guitar follow one continuous pitch line through the song and cut it into notes, instead of reacting to loudness spikes. No AI, no downloads.
+- **Filter cascade**: a vocal/guitar stereo filter, then a rhythm filter (harmonic/percussive split) so drums are removed before the melody is tracked. No AI.
 - Mix-only analysis (no model) is still approximate, especially Singing and Guitar.

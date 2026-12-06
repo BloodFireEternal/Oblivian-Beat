@@ -152,7 +152,11 @@ object Analyzer {
                 val k0 = bin(if (sing) 150f else 80f)
                 val k1 = min(kmax, bin(if (sing) 3500f else 5000f))
                 // A median over time keeps sustained tones and removes short transients (drums).
-                val hv = timeMedian(lg, k0, k1, if (sing) 4 else 3)
+                // Step 1 (vocal / guitar filter) already happened in the stereo spectrogram above.
+                // Step 2 (rhythm filter): split what is left into steady tones and sharp hits, and keep the tones.
+                val linear = kind == SpecKind.MID
+                val masked = hpss(lg, k0, k1, linear, keepHarmonic = true)
+                val hv = timeMedian(masked, 0, k1 - k0, 1)
                 val flux = fluxRows(hv, 0, hv[0].size)
                 val floor = if (isStem) 0.15f else 0.3f
                 val peaks = if (sing) pickPeaks(flux, 1.7f, 10, 5, floor) else pickPeaks(flux, 1.5f, 10, 3, floor)
@@ -273,6 +277,44 @@ object Analyzer {
             a[j + 1] = v
         }
         return a[n / 2]
+    }
+
+    /**
+     * Harmonic/percussive split with soft masks. Steady tones are smooth along time, drum hits are smooth
+     * along frequency; a median in each direction estimates both, and the share of each sets the mask.
+     * Returns the chosen part for bins k0 until k1, in the same units as [lg].
+     */
+    private fun hpss(lg: Array<FloatArray>, k0: Int, k1: Int, logUnits: Boolean, keepHarmonic: Boolean): Array<FloatArray> {
+        val nF = lg.size
+        val width = k1 - k0
+        val m = Array(nF) { f -> FloatArray(width) { k -> if (logUnits) exp(lg[f][k0 + k]) - 1f else lg[f][k0 + k] } }
+        val wT = 8
+        val wF = 8
+        val harm = Array(nF) { FloatArray(width) }
+        val buf = FloatArray(2 * max(wT, wF) + 1)
+        for (f in 0 until nF) {
+            val a = max(0, f - wT)
+            val b = min(nF - 1, f + wT)
+            for (k in 0 until width) {
+                for (j in a..b) buf[j - a] = m[j][k]
+                harm[f][k] = median(buf, b - a + 1)
+            }
+        }
+        val out = Array(nF) { FloatArray(width) }
+        for (f in 0 until nF) {
+            for (k in 0 until width) {
+                val a = max(0, k - wF)
+                val b = min(width - 1, k + wF)
+                for (j in a..b) buf[j - a] = m[f][j]
+                val perc = median(buf, b - a + 1)
+                val h2 = harm[f][k] * harm[f][k]
+                val p2 = perc * perc
+                val maskH = h2 / (h2 + p2 + 1e-12f)
+                val v = m[f][k] * (if (keepHarmonic) maskH else 1f - maskH)
+                out[f][k] = if (logUnits) ln(1f + v) else v
+            }
+        }
+        return out
     }
 
     private fun timeMedian(lg: Array<FloatArray>, k0: Int, k1: Int, w: Int): Array<FloatArray> {
